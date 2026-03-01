@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TP · PP · DP Parallelism Visualizer</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Noto+Sans+KR:wght@300;400;500;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0a0a0f; overflow-x: hidden; }
+  .mode-btn {
+    padding: 10px 22px; border: 2px solid #333; background: transparent;
+    color: #888; font-family: 'JetBrains Mono', monospace; font-size: 14px;
+    font-weight: 600; cursor: pointer; transition: all 0.3s ease; border-radius: 8px;
+  }
+  .mode-btn:hover { border-color: #555; color: #ccc; }
+  .mode-btn.active-tp { border-color: #4ECDC4; color: #4ECDC4; background: rgba(78,205,196,0.08); box-shadow: 0 0 20px rgba(78,205,196,0.15); }
+  .mode-btn.active-pp { border-color: #FF6B6B; color: #FF6B6B; background: rgba(255,107,107,0.08); box-shadow: 0 0 20px rgba(255,107,107,0.15); }
+  .mode-btn.active-dp { border-color: #FFEAA7; color: #FFEAA7; background: rgba(255,234,167,0.08); box-shadow: 0 0 20px rgba(255,234,167,0.15); }
+  @keyframes pulse { 0%, 100% { opacity: 0.5; } 50% { opacity: 1; } }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+  .info-card { animation: slideIn 0.3s ease; }
+  .slider-input {
+    -webkit-appearance: none; width: 100%; height: 4px;
+    background: #333; border-radius: 2px; outline: none;
+  }
+  .slider-input::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 16px; height: 16px;
+    background: #4ECDC4; border-radius: 50%; cursor: pointer;
+  }
+  .pulse-anim { animation: pulse 2s infinite; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState } = React;
+
+const GPU_COLORS = ["#FF6B6B","#4ECDC4","#45B7D1","#96CEB4","#FFEAA7","#DDA0DD","#FF8C42","#98D8C8"];
+const DP_COLORS = ["#FF6B6B","#4ECDC4","#45B7D1","#96CEB4"];
+
+function MemoryRow({ label, segments, total }) {
+  return (
+    <div style={{ display:"flex", alignItems:"center", gap:6, marginBottom:5 }}>
+      <div style={{ fontSize:10, color:"#666", width:40, textAlign:"right", fontWeight:500 }}>{label}</div>
+      <div style={{ flex:1, height:16, background:"#1a1a1a", borderRadius:4, overflow:"hidden", display:"flex" }}>
+        {segments.map((seg, i) => (
+          <div key={i} style={{
+            width: seg.pct+"%", height:"100%", background: seg.color+"bb",
+            borderRight: i < segments.length-1 ? "2px solid #0a0a0f" : "none",
+            transition: "width 0.4s ease",
+          }}/>
+        ))}
+      </div>
+      <div style={{ fontSize:10, color:"#888", width:40, fontWeight:600 }}>{total}</div>
+    </div>
+  );
+}
+
+function TPMemoryCorrect({ degree }) {
+  const replicatedPct = 30;
+  const shardedPct = Math.round(70/degree);
+  const totalActPct = replicatedPct + shardedPct;
+  return (
+    <div>
+      <MemoryRow label="Weight" segments={[{pct:Math.round(100/degree), color:"#4ECDC4"}]} total={Math.round(100/degree)+"%"} />
+      <MemoryRow label="Optim" segments={[{pct:Math.round(100/degree), color:"#4ECDC4"}]} total={Math.round(100/degree)+"%"} />
+      <div style={{ marginTop:10, marginBottom:2, fontSize:10, color:"#FF8C42", fontWeight:600 }}>⚠ Activation (혼합 구조)</div>
+      <MemoryRow label="Act" segments={[
+        {pct:replicatedPct, color:"#FF8C42"},
+        {pct:shardedPct, color:"#4ECDC4"},
+      ]} total={"≈"+totalActPct+"%"} />
+      <div style={{ display:"flex", gap:12, marginTop:6, fontSize:9, color:"#666", fontFamily:"'Noto Sans KR',sans-serif" }}>
+        <div><span style={{color:"#FF8C42",fontSize:11}}>■</span> 복제 (~30%)</div>
+        <div><span style={{color:"#4ECDC4",fontSize:11}}>■</span> 분할 (70%/{degree}={shardedPct}%)</div>
+      </div>
+      <div style={{ fontSize:9, color:"#555", marginTop:8, fontFamily:"'Noto Sans KR',sans-serif", lineHeight:1.7, padding:8, background:"rgba(255,140,66,0.05)", borderRadius:6, border:"1px solid rgba(255,140,66,0.1)" }}>
+        <div><b style={{color:"#FF8C42"}}>복제 부분</b>: layer 입출력 X (b×s×h), LayerNorm, Residual</div>
+        <div style={{marginLeft:8, color:"#555"}}>→ all-reduce 결과이므로 모든 GPU가 동일한 전체 텐서 보유</div>
+        <div style={{marginTop:4}}><b style={{color:"#4ECDC4"}}>분할 부분</b>: MLP intermediate (b×s×4h/{degree}), QKV, attn scores</div>
+        <div style={{marginLeft:8, color:"#555"}}>→ 각 GPU가 자기 partition만 보유. 4H가 제일 큼</div>
+        <div style={{ marginTop:6, color:"#444", borderTop:"1px solid #1a1a1a", paddingTop:4 }}>
+          💡 Sequence Parallelism(SP) 추가 시 → 복제 부분도 seq dim 분할 → Act 전체 ≈1/N
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PPMemoryCorrect({ degree }) {
+  return (
+    <div>
+      <MemoryRow label="Weight" segments={[{pct:Math.round(100/degree), color:"#FF6B6B"}]} total={Math.round(100/degree)+"%"} />
+      <MemoryRow label="Optim" segments={[{pct:Math.round(100/degree), color:"#FF6B6B"}]} total={Math.round(100/degree)+"%"} />
+      <MemoryRow label="Act" segments={[{pct:Math.round(100/degree), color:"#FF6B6B"}]} total={Math.round(100/degree)+"%"} />
+      <div style={{ fontSize:9, color:"#555", marginTop:8, fontFamily:"'Noto Sans KR',sans-serif", lineHeight:1.7, padding:8, background:"rgba(255,107,107,0.05)", borderRadius:6, border:"1px solid rgba(255,107,107,0.1)" }}>
+        <div>• 자기 stage 레이어만 보유 → <b style={{color:"#FF6B6B"}}>전부 1/{degree}</b></div>
+        <div>• 단, backward용 activation 저장 × micro-batch 수</div>
+        <div style={{color:"#444",marginTop:4}}>💡 μ-batch 많으면 bubble↓ 대신 activation 메모리↑ (트레이드오프)</div>
+      </div>
+    </div>
+  );
+}
+
+function DPMemoryCorrect({ degree }) {
+  return (
+    <div>
+      <MemoryRow label="Weight" segments={[{pct:100, color:"#FFEAA7"}]} total="100%" />
+      <MemoryRow label="Optim" segments={[{pct:100, color:"#FFEAA7"}]} total="100%" />
+      <MemoryRow label="Act" segments={[{pct:Math.round(100/degree), color:"#45B7D1"}]} total={Math.round(100/degree)+"%"} />
+      <div style={{ fontSize:9, color:"#555", marginTop:8, fontFamily:"'Noto Sans KR',sans-serif", lineHeight:1.7, padding:8, background:"rgba(255,234,167,0.05)", borderRadius:6, border:"1px solid rgba(255,234,167,0.1)" }}>
+        <div>• 모델 전체 <b style={{color:"#FFEAA7"}}>복제</b> → Weight + Optimizer 100%</div>
+        <div>• batch만 B/{degree}로 분할 → Activation <b style={{color:"#45B7D1"}}>1/{degree}</b></div>
+        <div style={{color:"#444",marginTop:4}}>💡 ZeRO Stage 1: Optim 분할 / Stage 2: +Gradient / Stage 3: +Weight</div>
+      </div>
+    </div>
+  );
+}
+
+function ComparisonTable({ highlight }) {
+  const rows = [
+    {item:"Weight",tp:"1/N",pp:"1/N",dp:"100%"},
+    {item:"Optimizer",tp:"1/N",pp:"1/N",dp:"100%"},
+    {item:"Gradient",tp:"1/N",pp:"1/N",dp:"100%*"},
+    {item:"Activation",tp:"혼합†",pp:"1/N",dp:"1/N"},
+    {item:"통신 종류",tp:"all-reduce",pp:"P2P",dp:"all-reduce"},
+    {item:"통신 위치",tp:"intra-layer",pp:"inter-stage",dp:"backward후"},
+    {item:"한계",tp:"NVLink 필수",pp:"bubble",dp:"모델≤1GPU"},
+  ];
+  const colors = {tp:"#4ECDC4",pp:"#FF6B6B",dp:"#FFEAA7"};
+  return (
+    <div style={{background:"rgba(255,255,255,0.03)",border:"1px solid #1a1a2e",borderRadius:10,padding:14}}>
+      <div style={{fontSize:12,color:"#888",marginBottom:8,fontWeight:600}}>TP vs PP vs DP 비교 (per GPU)</div>
+      <table style={{width:"100%",borderCollapse:"collapse",fontSize:10}}>
+        <thead><tr>
+          <th style={{textAlign:"left",color:"#555",padding:"4px 6px",borderBottom:"1px solid #222"}}></th>
+          {["tp","pp","dp"].map(k=>(
+            <th key={k} style={{textAlign:"center",padding:"4px 6px",borderBottom:"1px solid #222",color:highlight===k?colors[k]:"#555",fontWeight:highlight===k?700:400}}>{k.toUpperCase()}</th>
+          ))}
+        </tr></thead>
+        <tbody>
+          {rows.map((row,i)=>(
+            <tr key={i}>
+              <td style={{color:"#777",padding:"5px 6px",borderBottom:"1px solid #151515",fontFamily:"'Noto Sans KR',sans-serif",fontSize:10}}>{row.item}</td>
+              {["tp","pp","dp"].map(k=>(
+                <td key={k} style={{textAlign:"center",padding:"5px 4px",borderBottom:"1px solid #151515",color:highlight===k?colors[k]:"#555",fontFamily:"'Noto Sans KR',sans-serif",fontSize:10}}>{row[k]}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div style={{fontSize:8,color:"#444",marginTop:6,fontFamily:"'Noto Sans KR',sans-serif",lineHeight:1.6}}>
+        † TP Act 혼합: 레이어 I/O(X)는 all-reduce 결과→복제 / 내부(MLP 4H, attn)는 1/N 분할<br/>
+        * DP Gradient: ZeRO Stage 2+에서는 gradient도 GPU간 분할 가능
+      </div>
+    </div>
+  );
+}
+
+function TPView({ degree }) {
+  const layers = [
+    {name:"Input Embedding",split:false},
+    {name:"LayerNorm",split:false,replicated:true},
+    {name:"Self-Attention (Q,K,V)",split:true,detail:"head"},
+    {name:"Linear (Output Proj)",split:true,detail:"row",comm:true},
+    {name:"Residual + LayerNorm",split:false,replicated:true},
+    {name:"MLP Up (H→4H)",split:true,detail:"col"},
+    {name:"GeLU",split:true,detail:"독립"},
+    {name:"MLP Down (4H→H)",split:true,detail:"row",comm:true},
+    {name:"Residual → Output",split:false,replicated:true},
+  ];
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:4}}>
+      <div style={{fontSize:11,color:"#555",textAlign:"center",marginBottom:2}}>Transformer Layer 내부 (TP={degree})</div>
+      {layers.map((l,i)=>(
+        <div key={i}>
+          {l.split ? (
+            <div>
+              <div style={{display:"flex",gap:2}}>
+                {Array.from({length:degree}).map((_,g)=>(
+                  <div key={g} style={{
+                    flex:1,padding:"5px 2px",background:GPU_COLORS[g]+"1a",
+                    border:"1.5px solid "+GPU_COLORS[g]+"66",borderRadius:5,
+                    textAlign:"center",fontSize:8,color:GPU_COLORS[g],
+                  }}>
+                    <div style={{fontSize:7,opacity:0.5}}>GPU{g}</div>
+                    {l.name.split("(")[0].trim()}
+                    <div style={{fontSize:7,opacity:0.5}}>({l.detail} {g}/{degree})</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{fontSize:7,color:"#4ECDC466",textAlign:"center",padding:"1px 0"}}>
+                ↑ act: 각 GPU <b style={{color:"#4ECDC4"}}>1/{degree}</b>만 보유 (분할)
+              </div>
+              {l.comm && (
+                <div className="pulse-anim" style={{textAlign:"center",fontSize:8,color:"#4ECDC4",padding:"2px 0"}}>
+                  ▼ all-reduce (g) → 결과 X 복제됨 ▼
+                </div>
+              )}
+            </div>
+          ) : (
+            <div style={{
+              padding:"5px 8px",
+              background:l.replicated?"rgba(255,140,66,0.06)":"rgba(255,255,255,0.03)",
+              border:l.replicated?"1px solid rgba(255,140,66,0.2)":"1px solid #1e1e1e",
+              borderRadius:5,textAlign:"center",fontSize:9,color:l.replicated?"#FF8C42":"#888",
+            }}>
+              {l.name}
+              {l.replicated && <span style={{fontSize:7,color:"#FF8C42",marginLeft:4}}>(복제 — act 100% per GPU)</span>}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function PipelineTimeline({ stages, microbatches }) {
+  const totalSlots = microbatches + stages - 1;
+  return (
+    <div style={{overflowX:"auto"}}>
+      <div style={{display:"flex",flexDirection:"column",gap:2,minWidth:totalSlots*30}}>
+        {Array.from({length:stages}).map((_,s)=>(
+          <div key={s} style={{display:"flex",gap:1}}>
+            <div style={{width:36,fontSize:8,color:GPU_COLORS[s],lineHeight:"18px"}}>GPU{s}</div>
+            {Array.from({length:totalSlots}).map((_,t)=>{
+              const mb=t-s;
+              const isActive=mb>=0&&mb<microbatches;
+              return (
+                <div key={t} style={{
+                  width:26,height:18,borderRadius:3,
+                  background:isActive?GPU_COLORS[s]+"66":"rgba(255,255,255,0.02)",
+                  border:isActive?"1px solid "+GPU_COLORS[s]:"1px solid #151515",
+                  fontSize:7,display:"flex",alignItems:"center",justifyContent:"center",
+                  color:isActive?"#fff":"transparent",
+                }}>{isActive?"μ"+mb:""}</div>
+              );
+            })}
+          </div>
+        ))}
+        <div style={{marginLeft:36,fontSize:8,color:"#444",marginTop:2}}>
+          <span style={{color:"#FF6B6B"}}>← bubble →</span> time →
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PPView({ degree }) {
+  const totalLayers=8;
+  const layersPerGPU=totalLayers/degree;
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:6}}>
+      <div style={{fontSize:11,color:"#555",textAlign:"center",marginBottom:2}}>{totalLayers} Transformer Layers → {degree} stages</div>
+      {Array.from({length:degree}).map((_,stage)=>(
+        <div key={stage}>
+          <div style={{padding:10,background:GPU_COLORS[stage]+"10",border:"2px solid "+GPU_COLORS[stage]+"44",borderRadius:8}}>
+            <div style={{fontSize:10,color:GPU_COLORS[stage],fontWeight:600,marginBottom:4}}>GPU {stage} — Stage {stage}</div>
+            <div style={{display:"flex",gap:3}}>
+              {Array.from({length:layersPerGPU}).map((_,l)=>(
+                <div key={l} style={{
+                  flex:1,padding:"5px 3px",background:GPU_COLORS[stage]+"28",borderRadius:4,
+                  textAlign:"center",fontSize:9,color:GPU_COLORS[stage],
+                }}>Layer {stage*layersPerGPU+l}</div>
+              ))}
+            </div>
+            <div style={{fontSize:7,color:"#555",marginTop:3,textAlign:"center"}}>weight + optim + act 전부 이 stage만</div>
+          </div>
+          {stage<degree-1&&(
+            <div className="pulse-anim" style={{textAlign:"center",fontSize:8,color:"#FF6B6B",padding:"2px 0"}}>
+              ▼ activation P2P 전송 ▼
+            </div>
+          )}
+        </div>
+      ))}
+      <div style={{marginTop:8}}>
+        <div style={{fontSize:10,color:"#555",marginBottom:4,textAlign:"center"}}>Pipeline Schedule</div>
+        <PipelineTimeline stages={degree} microbatches={degree+2}/>
+      </div>
+    </div>
+  );
+}
+
+function DPView({ degree }) {
+  const layers=["Embedding","Layers 0-3","Layers 4-7","LM Head"];
+  return (
+    <div style={{display:"flex",flexDirection:"column",gap:10}}>
+      <div style={{fontSize:11,color:"#555",textAlign:"center"}}>모델 복제 ×{degree} + 배치 분할</div>
+      <div style={{padding:8,background:"rgba(255,234,167,0.05)",border:"1px solid rgba(255,234,167,0.15)",borderRadius:8,textAlign:"center"}}>
+        <div style={{fontSize:10,color:"#FFEAA7",marginBottom:4}}>Global Batch B={degree*8}</div>
+        <div style={{display:"flex",gap:2,justifyContent:"center"}}>
+          {Array.from({length:degree}).map((_,i)=>(
+            <div key={i} style={{padding:"3px 8px",background:DP_COLORS[i%4]+"30",border:"1px solid "+DP_COLORS[i%4],borderRadius:4,fontSize:9,color:DP_COLORS[i%4]}}>
+              B/{degree}=8
+            </div>
+          ))}
+        </div>
+      </div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+        {Array.from({length:Math.min(degree,4)}).map((_,g)=>(
+          <div key={g} style={{flex:"1 1 45%",padding:8,background:DP_COLORS[g]+"0a",border:"1.5px solid "+DP_COLORS[g]+"33",borderRadius:8}}>
+            <div style={{fontSize:9,color:DP_COLORS[g],fontWeight:600,marginBottom:4}}>GPU {g}</div>
+            {layers.map((l,li)=>(
+              <div key={li} style={{padding:"3px 4px",marginBottom:2,background:DP_COLORS[g]+"1a",borderRadius:3,fontSize:8,color:DP_COLORS[g],textAlign:"center"}}>
+                {l} <span style={{color:"#444"}}>(전체 복제)</span>
+              </div>
+            ))}
+            <div style={{fontSize:7,color:"#555",textAlign:"center",marginTop:2}}>data[{g*8}:{(g+1)*8}] → act 1/{degree}</div>
+          </div>
+        ))}
+      </div>
+      <div className="pulse-anim" style={{textAlign:"center",fontSize:9,color:"#FFEAA7",padding:5,background:"rgba(255,234,167,0.04)",borderRadius:6}}>
+        ← all-reduce ∇W across {degree} GPUs →
+      </div>
+    </div>
+  );
+}
+
+function TPDetail({ degree }) {
+  return (
+    <div style={{fontFamily:"'Noto Sans KR',sans-serif",fontSize:11,color:"#888",lineHeight:1.8}}>
+      <div style={{color:"#4ECDC4",fontWeight:600,marginBottom:4,fontSize:12}}>핵심 메커니즘</div>
+      <div>• MLP: 1st GEMM <span style={{color:"#4ECDC4"}}>col-split</span> → GeLU 독립 → 2nd row-split</div>
+      <div>• Attn: Q,K,V col-split → head별 독립 연산</div>
+      <div>• 통신: fwd 2 + bwd 2 = <span style={{color:"#FF6B6B"}}>4 all-reduce/layer</span></div>
+      <div>• LayerNorm, Dropout: 중복 계산 (통신 절약)</div>
+    </div>
+  );
+}
+
+function PPDetail({ degree }) {
+  return (
+    <div style={{fontFamily:"'Noto Sans KR',sans-serif",fontSize:11,color:"#888",lineHeight:1.8}}>
+      <div style={{color:"#FF6B6B",fontWeight:600,marginBottom:4,fontSize:12}}>핵심 메커니즘</div>
+      <div>• Layer 그룹을 stage별 GPU에 배치</div>
+      <div>• 통신: stage 간 activation <span style={{color:"#FF6B6B"}}>P2P 전송</span></div>
+      <div>• Bubble ≈ (stages-1) / micro-batches</div>
+      <div>• μ-batch↑ → bubble↓, act memory↑</div>
+    </div>
+  );
+}
+
+function DPDetail({ degree }) {
+  return (
+    <div style={{fontFamily:"'Noto Sans KR',sans-serif",fontSize:11,color:"#888",lineHeight:1.8}}>
+      <div style={{color:"#FFEAA7",fontWeight:600,marginBottom:4,fontSize:12}}>핵심 메커니즘</div>
+      <div>• 모델: 전체 <span style={{color:"#FFEAA7"}}>복제</span></div>
+      <div>• 데이터: Global batch B/{degree} 분할</div>
+      <div>• 통신: backward후 gradient <span style={{color:"#FFEAA7"}}>all-reduce</span></div>
+      <div>• 한계: 모델 전체 ≤ 단일 GPU HBM</div>
+    </div>
+  );
+}
+
+function App() {
+  const [mode, setMode] = useState("tp");
+  const [tpDegree, setTpDegree] = useState(4);
+  const [ppDegree, setPpDegree] = useState(4);
+  const [dpDegree, setDpDegree] = useState(4);
+
+  const modes = {
+    tp:{label:"Tensor Parallelism",short:"TP",color:"#4ECDC4",desc:"레이어 내부의 weight matrix를 GPU별로 column/row-wise 분할"},
+    pp:{label:"Pipeline Parallelism",short:"PP",color:"#FF6B6B",desc:"Transformer 레이어를 GPU별로 나눠서 파이프라인 처리"},
+    dp:{label:"Data Parallelism",short:"DP",color:"#FFEAA7",desc:"동일 모델을 복제하고, 배치를 GPU별로 분할"},
+  };
+
+  const degree = mode==="tp"?tpDegree:mode==="pp"?ppDegree:dpDegree;
+  const setDegree = (v) => {
+    if(mode==="tp") setTpDegree(v);
+    else if(mode==="pp") setPpDegree(v);
+    else setDpDegree(v);
+  };
+
+  return (
+    <div style={{
+      minHeight:"100vh",background:"#0a0a0f",color:"#e0e0e0",
+      fontFamily:"'JetBrains Mono','Fira Code',monospace",padding:20,boxSizing:"border-box",
+    }}>
+      {/* Header */}
+      <div style={{textAlign:"center",marginBottom:24}}>
+        <h1 style={{fontSize:24,fontWeight:700,color:"#fff",margin:0,letterSpacing:"-0.5px"}}>
+          <span style={{color:"#4ECDC4"}}>TP</span>{" · "}
+          <span style={{color:"#FF6B6B"}}>PP</span>{" · "}
+          <span style={{color:"#FFEAA7"}}>DP</span>
+          <span style={{color:"#555",fontWeight:300}}> Parallelism</span>
+        </h1>
+        <div style={{fontSize:11,color:"#444",marginTop:4}}>Total GPUs = TP × PP × DP</div>
+      </div>
+
+      {/* Mode Tabs */}
+      <div style={{display:"flex",gap:10,justifyContent:"center",marginBottom:20}}>
+        {Object.entries(modes).map(([key,val])=>(
+          <button key={key} className={"mode-btn "+(mode===key?"active-"+key:"")} onClick={()=>setMode(key)}>
+            {val.short}
+          </button>
+        ))}
+      </div>
+
+      {/* Desc */}
+      <div className="info-card" key={mode} style={{
+        textAlign:"center",marginBottom:20,padding:"10px 16px",
+        background:"rgba(255,255,255,0.03)",borderRadius:10,border:"1px solid #1a1a2e",
+        maxWidth:560,marginLeft:"auto",marginRight:"auto",
+      }}>
+        <div style={{fontSize:14,fontWeight:600,color:modes[mode].color}}>{modes[mode].label}</div>
+        <div style={{fontFamily:"'Noto Sans KR',sans-serif",fontSize:12,color:"#777",marginTop:2}}>{modes[mode].desc}</div>
+      </div>
+
+      {/* Main */}
+      <div style={{display:"flex",gap:20,maxWidth:1100,margin:"0 auto",alignItems:"flex-start",flexWrap:"wrap",justifyContent:"center"}}>
+        {/* Left */}
+        <div style={{flex:"1 1 400px",minWidth:300,maxWidth:500}}>
+          {mode==="tp"&&<TPView degree={tpDegree}/>}
+          {mode==="pp"&&<PPView degree={ppDegree}/>}
+          {mode==="dp"&&<DPView degree={dpDegree}/>}
+        </div>
+        {/* Right */}
+        <div style={{flex:"1 1 320px",minWidth:300,maxWidth:440}}>
+          {/* Slider */}
+          <div style={{background:"rgba(255,255,255,0.03)",border:"1px solid #1a1a2e",borderRadius:10,padding:14,marginBottom:14}}>
+            <div style={{fontSize:11,color:"#555",marginBottom:6}}>{modes[mode].short} Degree</div>
+            <input className="slider-input" type="range" min={2} max={8} step={2} value={degree} onChange={(e)=>setDegree(parseInt(e.target.value))}/>
+            <div style={{fontSize:20,fontWeight:700,color:modes[mode].color,textAlign:"center",marginTop:4}}>{degree} GPUs</div>
+          </div>
+
+          {/* Memory */}
+          <div className="info-card" key={mode+degree+"mem"} style={{
+            background:"rgba(255,255,255,0.03)",border:"1px solid #1a1a2e",borderRadius:10,padding:16,marginBottom:14,
+          }}>
+            <div style={{fontSize:12,color:"#888",marginBottom:12,fontWeight:600}}>GPU별 메모리 구성 (per GPU)</div>
+            {mode==="tp"&&<TPMemoryCorrect degree={degree}/>}
+            {mode==="pp"&&<PPMemoryCorrect degree={degree}/>}
+            {mode==="dp"&&<DPMemoryCorrect degree={degree}/>}
+          </div>
+
+          {/* Comparison */}
+          <ComparisonTable highlight={mode}/>
+
+          {/* Detail */}
+          <div className="info-card" key={mode+"det"} style={{
+            background:"rgba(255,255,255,0.03)",border:"1px solid #1a1a2e",borderRadius:10,padding:14,marginTop:14,
+          }}>
+            {mode==="tp"&&<TPDetail degree={degree}/>}
+            {mode==="pp"&&<PPDetail degree={degree}/>}
+            {mode==="dp"&&<DPDetail degree={degree}/>}
+          </div>
+        </div>
+      </div>
+
+      {/* Footer */}
+      <div style={{
+        textAlign:"center",marginTop:24,padding:12,
+        background:"rgba(78,205,196,0.04)",borderRadius:10,border:"1px solid rgba(78,205,196,0.12)",
+        maxWidth:580,marginLeft:"auto",marginRight:"auto",
+      }}>
+        <span style={{color:"#777",fontSize:11,fontFamily:"'Noto Sans KR',sans-serif"}}>Megatron-LM 8.3B: </span>
+        <span style={{color:"#4ECDC4",fontWeight:600,fontSize:12}}>TP=8</span>
+        <span style={{color:"#444"}}> × </span>
+        <span style={{color:"#FF6B6B",fontWeight:600,fontSize:12}}>PP=1</span>
+        <span style={{color:"#444"}}> × </span>
+        <span style={{color:"#FFEAA7",fontWeight:600,fontSize:12}}>DP=64</span>
+        <span style={{color:"#444"}}> = </span>
+        <span style={{color:"#fff",fontWeight:700,fontSize:13}}>512 GPUs</span>
+      </div>
+      <div style={{textAlign:"center",marginTop:10,fontSize:9,color:"#2a2a2a",fontFamily:"'Noto Sans KR',sans-serif"}}>
+        검증: NVIDIA Megatron Bridge Docs · PyTorch TP Tutorial · Determined AI · Colossal-AI
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.render(<App/>, document.getElementById("root"));
+</script>
+</body>
+</html>
